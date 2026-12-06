@@ -1,4 +1,8 @@
-use rust_vattention::{cuda::CudaSession, hub, text::TextTokenizer};
+use rust_vattention::{
+    cuda::{CudaSession, KvDtype},
+    hub,
+    text::TextTokenizer,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -70,18 +74,26 @@ fn hf_cuda_logits_match_transformers() {
         let reference: Expected =
             serde_json::from_slice(&std::fs::read(path.join("expected.json")).unwrap()).unwrap();
         for fp16 in [false, true] {
-            let mut gpu = CudaSession::new_with_fp16(&loaded.model, 0, 65536, fp16).unwrap();
-            for (&token, expected) in reference.tokens.iter().zip(&reference.logits) {
-                let actual = gpu.forward(token).unwrap();
-                let error = actual
-                    .iter()
-                    .zip(expected)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0., f32::max);
-                assert!(
-                    error < if fp16 { 5e-4 } else { 2e-5 },
-                    "{name}, fp16={fp16}: max logit error {error}"
-                );
+            for kv_dtype in [KvDtype::Fp32, KvDtype::Fp16] {
+                let mut gpu =
+                    CudaSession::new_with_dtypes(&loaded.model, 0, 65536, fp16, kv_dtype).unwrap();
+                for (&token, expected) in reference.tokens.iter().zip(&reference.logits) {
+                    let actual = gpu.forward(token).unwrap();
+                    let error = actual
+                        .iter()
+                        .zip(expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0., f32::max);
+                    assert!(
+                        error
+                            < if fp16 || kv_dtype == KvDtype::Fp16 {
+                                5e-4
+                            } else {
+                                2e-5
+                            },
+                        "{name}, fp16={fp16}: max logit error {error}"
+                    );
+                }
             }
         }
     }
@@ -141,71 +153,87 @@ fn hf_batched_prefill_matches_transformers() {
         let reference: Expected =
             serde_json::from_slice(&std::fs::read(path.join("expected.json")).unwrap()).unwrap();
         for fp16 in [false, true] {
-            let mut gpu = CudaSession::new_with_fp16(&loaded.model, 0, 65536, fp16).unwrap();
-            for split in [1, 2, 4, 5, 16, 256, 257]
-                .into_iter()
-                .filter(|&n| n <= reference.tokens.len())
-            {
-                gpu.reset_and_release().unwrap();
-                let actual = gpu.prefill(&reference.tokens[..split]).unwrap();
-                let err = actual
-                    .iter()
-                    .zip(&reference.logits[split - 1])
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0., f32::max);
-                assert!(
-                    err < if fp16 { 5e-4 } else { 2e-5 },
-                    "{name}, split={split}, fp16={fp16}: {err}"
-                );
-                assert_eq!(gpu.position(), split);
-                for i in split..reference.tokens.len() {
-                    let actual = gpu.forward(reference.tokens[i]).unwrap();
+            for kv_dtype in [KvDtype::Fp32, KvDtype::Fp16] {
+                let mut gpu =
+                    CudaSession::new_with_dtypes(&loaded.model, 0, 65536, fp16, kv_dtype).unwrap();
+                for split in [1, 2, 3, 4, 5, 16, 256, 257]
+                    .into_iter()
+                    .filter(|&n| n <= reference.tokens.len())
+                {
+                    gpu.reset_and_release().unwrap();
+                    let actual = gpu.prefill(&reference.tokens[..split]).unwrap();
                     let err = actual
                         .iter()
-                        .zip(&reference.logits[i])
+                        .zip(&reference.logits[split - 1])
                         .map(|(a, b)| (a - b).abs())
                         .fold(0., f32::max);
                     assert!(
-                        err < if fp16 { 5e-4 } else { 2e-5 },
-                        "decode after prefill: {name}, token={i}, fp16={fp16}: {err}"
+                        err < if fp16 || kv_dtype == KvDtype::Fp16 {
+                            5e-4
+                        } else {
+                            2e-5
+                        },
+                        "{name}, split={split}, fp16={fp16}: {err}"
+                    );
+                    assert_eq!(gpu.position(), split);
+                    for i in split..reference.tokens.len() {
+                        let actual = gpu.forward(reference.tokens[i]).unwrap();
+                        let err = actual
+                            .iter()
+                            .zip(&reference.logits[i])
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0., f32::max);
+                        assert!(
+                            err < if fp16 || kv_dtype == KvDtype::Fp16 {
+                                5e-4
+                            } else {
+                                2e-5
+                            },
+                            "decode after prefill: {name}, token={i}, fp16={fp16}: {err}"
+                        );
+                    }
+                }
+                gpu.reset();
+                gpu.prefill(&reference.tokens[..2]).unwrap();
+                let actual = gpu.prefill(&reference.tokens[2..]).unwrap();
+                let err = actual
+                    .iter()
+                    .zip(reference.logits.last().unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0., f32::max);
+                assert!(
+                    err < if fp16 || kv_dtype == KvDtype::Fp16 {
+                        5e-4
+                    } else {
+                        2e-5
+                    },
+                    "appended prefill: {name}, fp16={fp16}: {err}"
+                );
+                let best = |logits: &[f32]| {
+                    logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
+                        .unwrap()
+                        .0
+                };
+                gpu.reset_and_release().unwrap();
+                assert_eq!(
+                    gpu.prefill_greedy(&reference.tokens[..3]).unwrap(),
+                    best(&reference.logits[2]),
+                    "{name} greedy prefill weights_fp16={fp16} kv={kv_dtype:?}"
+                );
+                for i in 3..reference.tokens.len() {
+                    assert_eq!(
+                        gpu.forward_greedy(reference.tokens[i]).unwrap(),
+                        best(&reference.logits[i])
                     );
                 }
+                let position = gpu.position();
+                assert!(gpu.prefill(&[]).is_err());
+                assert!(gpu.prefill(&[loaded.model.config().vocab_size]).is_err());
+                assert_eq!(gpu.position(), position);
             }
-            gpu.reset();
-            gpu.prefill(&reference.tokens[..2]).unwrap();
-            let actual = gpu.prefill(&reference.tokens[2..]).unwrap();
-            let err = actual
-                .iter()
-                .zip(reference.logits.last().unwrap())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0., f32::max);
-            assert!(
-                err < if fp16 { 5e-4 } else { 2e-5 },
-                "appended prefill: {name}, fp16={fp16}: {err}"
-            );
-            let best = |logits: &[f32]| {
-                logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
-                    .unwrap()
-                    .0
-            };
-            gpu.reset_and_release().unwrap();
-            assert_eq!(
-                gpu.prefill_greedy(&reference.tokens[..3]).unwrap(),
-                best(&reference.logits[2])
-            );
-            for i in 3..reference.tokens.len() {
-                assert_eq!(
-                    gpu.forward_greedy(reference.tokens[i]).unwrap(),
-                    best(&reference.logits[i])
-                );
-            }
-            let position = gpu.position();
-            assert!(gpu.prefill(&[]).is_err());
-            assert!(gpu.prefill(&[loaded.model.config().vocab_size]).is_err());
-            assert_eq!(gpu.position(), position);
         }
     }
 }

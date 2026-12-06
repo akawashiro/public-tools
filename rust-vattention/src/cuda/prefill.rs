@@ -106,7 +106,7 @@ impl CudaSession {
             self.position + tokens.len(),
             self.config.head_dim,
             self.config.kv_heads,
-            4,
+            self.kv_bytes,
         ])?;
         for b in self.keys.iter_mut().chain(&mut self.values) {
             b.ensure_bytes(bytes)?;
@@ -177,7 +177,7 @@ impl CudaSession {
             if layer == 0 {
                 self.batch_norm(p.xb.ptr, p.x.ptr, l.att_norm.start, n)?;
             }
-            self.gemm(
+            self.gemm_fused_input(
                 p.qkv.ptr,
                 p.xb.ptr,
                 l.q.start + layer * (q + 2 * kv) * d,
@@ -193,8 +193,7 @@ impl CudaSession {
                 .k_norm
                 .as_ref()
                 .map_or(0, |r| self.weight(r.start + layer * c.head_dim));
-            self.launch(
-                "qkv_transform",
+            self.launch_qkv(
                 &[
                     p.q.ptr,
                     p.qkv.ptr,
@@ -211,6 +210,7 @@ impl CudaSession {
                     c.rms_norm_eps.to_bits() as u64,
                     c.rope_theta.to_bits() as u64,
                     self.position as u64,
+                    n as u64,
                 ],
                 n * (c.heads + 2 * c.kv_heads),
             )?;
@@ -243,9 +243,17 @@ impl CudaSession {
                 self.gemm(p.residual.ptr, p.xb.ptr, l.o.start + layer * d * q, q, d, n)?;
             }
             self.launch(
-                "add_norm",
+                if self.fuse_half_input() {
+                    "add_norm_half"
+                } else {
+                    "add_norm"
+                },
                 &[
-                    p.xb.ptr,
+                    if self.fuse_half_input() {
+                        p.half.ptr
+                    } else {
+                        p.xb.ptr
+                    },
                     p.x.ptr,
                     p.residual.ptr,
                     self.weight(l.ffn_norm.start + layer * d),
@@ -255,7 +263,7 @@ impl CudaSession {
                 n,
             )?;
             let f = d * c.hidden_dim;
-            self.gemm(
+            self.gemm_fused_input(
                 p.gateup.ptr,
                 p.xb.ptr,
                 l.up.start + layer * 3 * f,
@@ -264,11 +272,24 @@ impl CudaSession {
                 n,
             )?;
             self.launch(
-                "swiglu_pair",
-                &[p.hidden.ptr, p.gateup.ptr, c.hidden_dim as u64, n as u64],
+                if self.fuse_half_input() {
+                    "swiglu_pair_half"
+                } else {
+                    "swiglu_pair"
+                },
+                &[
+                    if self.fuse_half_input() {
+                        p.half.ptr
+                    } else {
+                        p.hidden.ptr
+                    },
+                    p.gateup.ptr,
+                    c.hidden_dim as u64,
+                    n as u64,
+                ],
                 (n * c.hidden_dim).div_ceil(256),
             )?;
-            self.gemm(
+            self.gemm_fused_input(
                 p.residual.ptr,
                 p.hidden.ptr,
                 l.down.start + layer * 3 * f,
@@ -278,9 +299,17 @@ impl CudaSession {
             )?;
             if layer + 1 < c.layers {
                 self.launch(
-                    "add_norm",
+                    if self.fuse_half_input() {
+                        "add_norm_half"
+                    } else {
+                        "add_norm"
+                    },
                     &[
-                        p.xb.ptr,
+                        if self.fuse_half_input() {
+                            p.half.ptr
+                        } else {
+                            p.xb.ptr
+                        },
                         p.x.ptr,
                         p.residual.ptr,
                         self.weight(l.att_norm.start + (layer + 1) * d),
@@ -302,9 +331,17 @@ impl CudaSession {
 
     fn batch_norm(&self, out: u64, input: u64, weight: usize, n: usize) -> Result<()> {
         self.launch(
-            "norm_batch",
+            if self.fuse_half_input() {
+                "norm_batch_half"
+            } else {
+                "norm_batch"
+            },
             &[
-                out,
+                if self.fuse_half_input() {
+                    self.prefill.as_ref().unwrap().half.ptr
+                } else {
+                    out
+                },
                 input,
                 self.weight(weight),
                 self.config.dim as u64,
@@ -312,6 +349,33 @@ impl CudaSession {
             ],
             n,
         )
+    }
+
+    fn fuse_half_input(&self) -> bool {
+        self.fused_prefill && self.weight_bytes == 2
+    }
+    fn gemm_fused_input(
+        &self,
+        out: u64,
+        input: u64,
+        weight: usize,
+        columns: usize,
+        rows: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        if self.fuse_half_input() {
+            self.gemm_prepared(
+                out,
+                self.prefill.as_ref().unwrap().half.ptr,
+                weight,
+                columns,
+                rows,
+                tokens,
+                true,
+            )
+        } else {
+            self.gemm(out, input, weight, columns, rows, tokens)
+        }
     }
 
     fn gemm(

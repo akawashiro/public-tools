@@ -8,11 +8,11 @@ pub mod vattention_tiles {
     use cutile::core::*;
 
     #[cutile::entry(optimization_hints=(sm_120=(num_cta_in_cga=1,),))]
-    fn vmm_attention<E: ElementType, const BM: i32, const BN: i32, const D: i32>(
+    fn vmm_attention<E: ElementType, C:ElementType, const BM: i32, const BN: i32, const D: i32>(
         out: &mut Tensor<f16, { [1, BM, D] }>,
         q: &Tensor<f32, { [-1, -1, D] }>,
-        k: &Tensor<f32, { [-1, -1, D] }>,
-        v: &Tensor<f32, { [-1, -1, D] }>,
+        k: &Tensor<C, { [-1, -1, D] }>,
+        v: &Tensor<C, { [-1, -1, D] }>,
         scale: f32,
         position: i32,
         window: i32,
@@ -46,7 +46,7 @@ pub mod vattention_tiles {
             first = max(0i32, position + qb * BM + 1i32 - window) / BN;
         }
         for j in first..end {
-            let kf: Tile<f32, { [BN, D] }> = kp.load([kh, j, 0i32]).reshape(shape![BN, D]);
+            let kf: Tile<C, { [BN, D] }> = kp.load([kh, j, 0i32]).reshape(shape![BN, D]);
             let kt: Tile<E, { [D, BN] }> = convert_tile(kf.transpose());
             let dot: Tile<f32, { [BM, BN] }> = mma(qt, kt, zero_scores);
             let scores: Tile<f32, { [BM, BN] }> =
@@ -71,7 +71,7 @@ pub mod vattention_tiles {
             denominator = denominator * alpha + mass;
             acc = acc * alpha.broadcast(shape![BM, D]);
             let pt: Tile<E, { [BM, BN] }> = convert_tile(p);
-            let vf: Tile<f32, { [BN, D] }> = vp.load([kh, j, 0i32]).reshape(shape![BN, D]);
+            let vf: Tile<C, { [BN, D] }> = vp.load([kh, j, 0i32]).reshape(shape![BN, D]);
             let vt: Tile<E, { [BN, D] }> = convert_tile(vf);
             acc = mma(pt, vt, acc);
             maximum = next;

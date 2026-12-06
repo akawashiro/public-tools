@@ -17,6 +17,23 @@ __device__ float load_weight(const W* w, U i) {
 typedef float W;
 __device__ float load_weight(const W* w, U i) { return w[i]; }
 #endif
+#ifdef KV_FP16
+typedef unsigned short KV;
+__device__ __forceinline__ float load_kv(const KV* p,U i) {
+    float v; asm("cvt.f32.f16 %0, %1;" : "=f"(v) : "h"(p[i])); return v;
+}
+__device__ __forceinline__ void store_kv(KV* p,U i,float v) {
+    unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v)); p[i]=h;
+}
+#else
+typedef float KV;
+__device__ __forceinline__ float load_kv(const KV* p,U i) { return p[i]; }
+__device__ __forceinline__ void store_kv(KV* p,U i,float v) { p[i]=v; }
+#endif
+extern "C" __global__ void cache_write(KV* keys,KV* values,const float* k,const float* v,U n) {
+    U i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) { store_kv(keys,i,k[i]);store_kv(values,i,v[i]); }
+}
 extern "C" __global__ void embedding(float* out, const W* w, U token, U d) {
     U i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < d) out[i] = load_weight(w, token*d+i);
@@ -93,13 +110,13 @@ extern "C" __global__ void swiglu(float* h, const float* gate, U n) {
     U i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) h[i] = h[i]/(1.f+expf(-h[i]))*gate[i];
 }
-extern "C" __global__ void scores(float* scores, const float* q, const float* keys,
+extern "C" __global__ void scores(float* scores, const float* q, const KV* keys,
                                   U head, U kv, U kv_mul, U length) {
     U h = blockIdx.x/length, t = blockIdx.x%length;
     if (t<attention_first(length)) { if (threadIdx.x==0) scores[h*length+t]=-__int_as_float(0x7f800000); return; }
     U key = t*kv+(h/kv_mul)*head;
     float sum = 0;
-    for (U i=threadIdx.x; i<head; i+=blockDim.x) sum += q[h*head+i]*keys[key+i];
+    for (U i=threadIdx.x; i<head; i+=blockDim.x) sum += q[h*head+i]*load_kv(keys,key+i);
     sum = sum_block(sum);
     if (threadIdx.x==0) scores[h*length+t] = sum/sqrtf(float(head));
 }
@@ -119,13 +136,13 @@ extern "C" __global__ void attention_softmax(float* scores, U length) {
     sum = sum_block(sum);
     for (U t=threadIdx.x; t<length; t+=blockDim.x) x[t] /= sum;
 }
-extern "C" __global__ void attention_values(float* out, const float* scores, const float* values,
+extern "C" __global__ void attention_values(float* out, const float* scores, const KV* values,
                                             U dim, U head, U kv, U kv_mul, U length) {
     U i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=dim) return;
     U h = i/head, j = i%head, offset = (h/kv_mul)*head+j;
     float sum = 0;
-    for (U t=attention_first(length); t<length; ++t) sum += scores[h*length+t]*values[t*kv+offset];
+    for (U t=attention_first(length); t<length; ++t) sum += scores[h*length+t]*load_kv(values,t*kv+offset);
     out[i] = sum;
 }
 
@@ -160,8 +177,8 @@ __device__ float max_block(float x) {
 }
 // Exact causal attention, online softmax in 256-key tiles, no score matrix.
 // Every K/V access is into base + token*stride of a VMM reservation.
-extern "C" __global__ void batch_attention(float* out, const float* q, const float* keys,
-    const float* values, U head, U heads, U kv_heads, U pos) {
+extern "C" __global__ void batch_attention(float* out, const float* q, const KV* keys,
+    const KV* values, U head, U heads, U kv_heads, U pos) {
     if (pos==~(U)0) pos=step_pos;
     U h=blockIdx.x%heads, query=blockIdx.x/heads, length=pos+query+1;
     U kv=kv_heads*head, kh=(h/(heads/kv_heads))*head;
@@ -175,7 +192,7 @@ extern "C" __global__ void batch_attention(float* out, const float* q, const flo
         U count=min((U)256,length-start);
         for (U j=warp;j<256;j+=8) {
             float dot=0;
-            if (j<count) for (U i=lane;i<head;i+=32) dot+=query_vec[i]*keys[(start+j)*kv+kh+i];
+            if (j<count) for (U i=lane;i<head;i+=32) dot+=query_vec[i]*load_kv(keys,(start+j)*kv+kh+i);
             for (int d=16;d;d/=2) dot+=__shfl_down_sync(0xffffffff,dot,d);
             if (lane==0) scores_tile[j]=j<count ? dot*rsqrtf(float(head)) : -__int_as_float(0x7f800000);
         }
@@ -188,7 +205,7 @@ extern "C" __global__ void batch_attention(float* out, const float* q, const flo
         __syncthreads();
         if (threadIdx.x<head) {
             acc*=alpha;
-            for (U j=0;j<count;++j) acc+=scores_tile[j]*values[(start+j)*kv+kh+threadIdx.x];
+            for (U j=0;j<count;++j) acc+=scores_tile[j]*load_kv(values,(start+j)*kv+kh+threadIdx.x);
         }
         __syncthreads();
         m=next_m; denom=next_denom;
@@ -247,4 +264,27 @@ extern "C" __global__ void argmax(const float* values, const unsigned* ids, U co
 extern "C" __global__ void add_bias(float* x, const W* bias, U n) {
     U i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) x[i]+=load_weight(bias,i);
+}
+
+// Fused FP16 projection-input stores preserve the existing FP32 norm/SwiGLU
+// arithmetic and the same final rounding boundary as the separate to_half pass.
+__device__ __forceinline__ void store_half(unsigned short* out,U i,float x) {
+    unsigned short h;asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));out[i]=h;
+}
+extern "C" __global__ void norm_batch_half(unsigned short* out,const float* x,const W* w,U n,U eps) {
+    U token=blockIdx.x;x+=token*n;out+=token*n;float sum=0.f;
+    for (U i=threadIdx.x;i<n;i+=256) sum+=x[i]*x[i];
+    float scale=rsqrtf(sum_block(sum)/float(n)+__uint_as_float((unsigned)eps));
+    for (U i=threadIdx.x;i<n;i+=256) store_half(out,i,x[i]*scale*load_weight(w,i));
+}
+extern "C" __global__ void add_norm_half(unsigned short* out,float* x,const float* residual,const W* w,U n,U eps) {
+    U token=blockIdx.x;x+=token*n;residual+=token*n;out+=token*n;float sum=0.f;
+    for (U i=threadIdx.x;i<n;i+=256) {float v=x[i]+residual[i];x[i]=v;sum+=v*v;}
+    float scale=rsqrtf(sum_block(sum)/float(n)+__uint_as_float((unsigned)eps));
+    for (U i=threadIdx.x;i<n;i+=256) store_half(out,i,x[i]*scale*load_weight(w,i));
+}
+extern "C" __global__ void swiglu_pair_half(unsigned short* out,const float* pair,U hidden,U count) {
+    U i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=hidden*count)return;
+    U token=i/hidden,j=i%hidden;float x=pair[token*2*hidden+j];
+    store_half(out,i,x/(1.f+expf(-x))*pair[token*2*hidden+hidden+j]);
 }

@@ -60,7 +60,7 @@ impl CudaSession {
             queries,
             keys,
             scores: Buffer::new(&self.ctx, size)?,
-            probs: Buffer::new(&self.ctx, size)?,
+            probs: Buffer::new_bytes(&self.ctx, size * self.kv_bytes)?,
         });
         Ok(())
     }
@@ -106,6 +106,18 @@ impl CudaSession {
         let head = c.head_dim;
         let qdim = c.heads * head;
         let kv = c.kv_heads * head;
+        let input_bytes = self.kv_bytes;
+        let q_input = if self.kv_bytes == 2 {
+            let half = half_output;
+            self.launch(
+                "to_half",
+                &[half, q, (n * qdim) as u64],
+                (n * qdim).div_ceil(256),
+            )?;
+            half
+        } else {
+            q
+        };
         for start in (0..n).step_by(a.queries) {
             let count = a.queries.min(n - start);
             for group in 0..groups {
@@ -120,7 +132,7 @@ impl CudaSession {
                         stride: head,
                     },
                     Matrix {
-                        ptr: q + ((group * head + start * qdim) * 4) as u64,
+                        ptr: q_input + ((group * head + start * qdim) * input_bytes) as u64,
                         leading: qdim,
                         stride: groups * head,
                     },
@@ -156,7 +168,7 @@ impl CudaSession {
                         stride: head,
                     },
                     Matrix {
-                        ptr: a.probs.ptr + (group * a.queries * length * 4) as u64,
+                        ptr: a.probs.ptr + (group * a.queries * length * input_bytes) as u64,
                         leading: length,
                         stride: groups * a.queries * length,
                     },
@@ -193,6 +205,11 @@ impl CudaSession {
         out: Matrix,
     ) -> Result<()> {
         let beta = 0f32;
+        let input_kind = if self.kv_bytes == 2 {
+            blas::cudaDataType_t::CUDA_R_16F
+        } else {
+            blas::cudaDataType_t::CUDA_R_32F
+        };
         // SAFETY: matrices are subviews of live, mapped VMM prefixes or owned
         // scratch. Input batches may interleave, but output matrices are disjoint.
         // All calls and consumers are ordered on the session's private stream.
@@ -210,11 +227,11 @@ impl CudaSession {
                 i32::try_from(dims[2])?,
                 (&alpha as *const f32).cast(),
                 a.ptr as *const _,
-                blas::cudaDataType_t::CUDA_R_32F,
+                input_kind,
                 i32::try_from(a.leading)?,
                 i64::try_from(a.stride)?,
                 b.ptr as *const _,
-                blas::cudaDataType_t::CUDA_R_32F,
+                input_kind,
                 i32::try_from(b.leading)?,
                 i64::try_from(b.stride)?,
                 (&beta as *const f32).cast(),
@@ -223,7 +240,11 @@ impl CudaSession {
                 i32::try_from(out.leading)?,
                 i64::try_from(out.stride)?,
                 i32::try_from(batches)?,
-                blas::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+                if self.kv_bytes == 2 {
+                    blas::cublasComputeType_t::CUBLAS_COMPUTE_32F
+                } else {
+                    blas::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
+                },
                 blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )
             .result()?;

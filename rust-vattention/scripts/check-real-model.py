@@ -12,6 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--model', default='Qwen/Qwen3-0.6B')
 parser.add_argument('--port', type=int, default=8101)
 parser.add_argument('--weight-dtype', choices=['fp16', 'fp32'], default='fp16')
+parser.add_argument('--kv-dtype', choices=['fp16', 'fp32'], default='fp32')
 args = parser.parse_args()
 cache = root/'models/hub'/('models--'+args.model.replace('/', '--'))
 snapshot = cache/'snapshots'/(cache/'refs/main').read_text().strip()
@@ -33,7 +34,7 @@ inputs = tokenizer(prompt,return_tensors='pt')
 with torch.no_grad():
     generated = model.generate(**inputs,max_new_tokens=8,do_sample=False)
 expected = tokenizer.decode(generated[0,inputs.input_ids.shape[1]:],skip_special_tokens=True)
-server = subprocess.Popen([str(root/'target/release/rust-vattention'),'--serve','--model',name,'--weight-dtype',args.weight_dtype,'--context-length','512','--port',str(args.port)])
+server = subprocess.Popen([str(root/'target/release/rust-vattention'),'--serve','--model',name,'--weight-dtype',args.weight_dtype,'--kv-dtype',args.kv_dtype,'--context-length','512','--port',str(args.port)])
 client = OpenAI(base_url=f'http://127.0.0.1:{args.port}/v1',api_key='unused')
 try:
     for _ in range(120):

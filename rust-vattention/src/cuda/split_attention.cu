@@ -1,7 +1,7 @@
 // Parallel KV partitions are computation tiles, not allocation/block tables.
 // Every address remains VMM base + token*KV_stride + head_offset.
-extern "C" __global__ void decode_attention_partial(float* partial,const float* q,const float* keys,
-    const float* values,U head,U heads,U kv_heads,U capacity) {
+extern "C" __global__ void decode_attention_partial(float* partial,const float* q,const KV* keys,
+    const KV* values,U head,U heads,U kv_heads,U capacity) {
     U h=blockIdx.x%heads,segment=blockIdx.x/heads,start=segment*256,length=step_pos+1;
     U first=attention_first(length);
     if (start>=length || start+256<=first) return;
@@ -12,7 +12,7 @@ extern "C" __global__ void decode_attention_partial(float* partial,const float* 
     __syncthreads();
     for (U j=warp;j<256;j+=8) {
         float dot=0;
-        if (j<count && start+j>=first) for (U i=lane;i<head;i+=32) dot+=query[i]*keys[(start+j)*kv+kh+i];
+        if (j<count && start+j>=first) for (U i=lane;i<head;i+=32) dot+=query[i]*load_kv(keys,(start+j)*kv+kh+i);
         for (int d=16;d;d/=2) dot+=__shfl_down_sync(0xffffffff,dot,d);
         if (lane==0) scores[j]=j<count && start+j>=first ? dot*rsqrtf(float(head)) : -__int_as_float(0x7f800000);
     }
@@ -25,7 +25,7 @@ extern "C" __global__ void decode_attention_partial(float* partial,const float* 
     U base=(h*capacity+segment)*(head+2);
     if (threadIdx.x<head) {
         float acc=0;
-        for (U j=0;j<count;++j) acc=__fmaf_rn(scores[j],values[(start+j)*kv+kh+threadIdx.x],acc);
+        for (U j=0;j<count;++j) acc=__fmaf_rn(scores[j],load_kv(values,(start+j)*kv+kh+threadIdx.x),acc);
         partial[base+threadIdx.x]=acc;
     }
     if (threadIdx.x==0) {partial[base+head]=maximum;partial[base+head+1]=denom;}

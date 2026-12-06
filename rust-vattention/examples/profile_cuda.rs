@@ -14,6 +14,11 @@ struct Args {
     repeats: usize,
     #[arg(long)]
     greedy: bool,
+    /// Capture only warmed prefill with Nsight --capture-range=cudaProfilerApi.
+    #[arg(long)]
+    capture_prefill: bool,
+    #[arg(long,default_value="fp32",value_parser=["fp32","fp16"])]
+    kv_dtype: String,
 }
 fn main() -> Result<()> {
     let a = Args::parse();
@@ -21,7 +26,17 @@ fn main() -> Result<()> {
     loaded
         .model
         .limit_context((a.tokens + a.steps + 1).max(512))?;
-    let mut gpu = CudaSession::new_with_fp16(&loaded.model, 0, 65536, true)?;
+    let mut gpu = CudaSession::new_with_dtypes(
+        &loaded.model,
+        0,
+        65536,
+        true,
+        if a.kv_dtype == "fp16" {
+            rust_vattention::cuda::KvDtype::Fp16
+        } else {
+            rust_vattention::cuda::KvDtype::Fp32
+        },
+    )?;
     let ids: Vec<_> = (0..a.tokens)
         .map(|i| (i * 773 + 17) % loaded.model.config().vocab_size)
         .collect();
@@ -34,6 +49,11 @@ fn main() -> Result<()> {
     }
     for i in 0..a.repeats {
         gpu.reset();
+        let _capture = if a.capture_prefill {
+            Some(cudarc::driver::Profiler::new()?)
+        } else {
+            None
+        };
         let start = Instant::now();
         if a.greedy {
             gpu.prefill_greedy(&ids)?;
@@ -41,6 +61,7 @@ fn main() -> Result<()> {
             gpu.prefill(&ids)?;
         }
         let prefill = start.elapsed().as_secs_f64();
+        drop(_capture);
         let start = Instant::now();
         for j in 0..a.steps {
             let token = (j * 97 + 21) % loaded.model.config().vocab_size;

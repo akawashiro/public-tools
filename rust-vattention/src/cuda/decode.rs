@@ -80,7 +80,8 @@ impl CudaSession {
         }
         ensure!(token < self.config.vocab_size, "token outside vocabulary");
         ensure!(self.position < self.config.context, "context limit reached");
-        let bytes = (self.position + 1) * self.config.head_dim * self.config.kv_heads * 4;
+        let bytes =
+            (self.position + 1) * self.config.head_dim * self.config.kv_heads * self.kv_bytes;
         for b in self.keys.iter_mut().chain(&mut self.values) {
             b.ensure_bytes(bytes)?;
         }
@@ -211,8 +212,7 @@ impl CudaSession {
                 .k_norm
                 .as_ref()
                 .map_or(0, |r| self.weight(r.start + layer * c.head_dim));
-            self.launch(
-                "qkv_transform",
+            self.launch_qkv(
                 &[
                     self.q.ptr,
                     self.qkv.ptr,
@@ -229,6 +229,7 @@ impl CudaSession {
                     c.rms_norm_eps.to_bits() as u64,
                     c.rope_theta.to_bits() as u64,
                     u64::MAX,
+                    1,
                 ],
                 c.heads + 2 * c.kv_heads,
             )?;

@@ -39,6 +39,9 @@ struct Args {
     /// GPU weight storage; sums, activations and KV remain FP32.
     #[arg(long, value_enum, default_value_t = WeightDtype::Fp32)]
     weight_dtype: WeightDtype,
+    /// GPU K/V cache storage precision; accumulation remains FP32.
+    #[arg(long, value_enum, default_value_t=WeightDtype::Fp32)]
+    kv_dtype: WeightDtype,
     /// Limit the model context (recommended for large default contexts).
     #[arg(long)]
     context_length: Option<usize>,
@@ -104,6 +107,10 @@ impl Engine<'_> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        matches!(args.backend, Backend::Cuda) || matches!(args.kv_dtype, WeightDtype::Fp32),
+        "FP16 KV storage requires the CUDA backend"
+    );
     ensure!(args.threads > 0, "threads must be positive");
     let mut sampler = Sampler::new(args.temperature, args.top_p, args.seed)?;
     rayon::ThreadPoolBuilder::new()
@@ -145,7 +152,7 @@ async fn main() -> Result<()> {
         model.limit_context(context)?;
     }
     if args.serve {
-        return rust_vattention::server::serve(
+        return rust_vattention::server::serve_with_kv_dtype(
             model,
             tokenizer,
             args.model,
@@ -155,6 +162,11 @@ async fn main() -> Result<()> {
             args.device,
             chunk_bytes,
             matches!(args.weight_dtype, WeightDtype::Fp16),
+            if matches!(args.kv_dtype, WeightDtype::Fp16) {
+                rust_vattention::cuda::KvDtype::Fp16
+            } else {
+                rust_vattention::cuda::KvDtype::Fp32
+            },
         )
         .await;
     }
@@ -177,11 +189,16 @@ async fn main() -> Result<()> {
         start.elapsed().as_secs_f64()
     );
     let mut session = match args.backend {
-        Backend::Cuda => Engine::Cuda(Box::new(CudaSession::new_with_fp16(
+        Backend::Cuda => Engine::Cuda(Box::new(CudaSession::new_with_dtypes(
             &model,
             args.device,
             chunk_bytes,
             matches!(args.weight_dtype, WeightDtype::Fp16),
+            if matches!(args.kv_dtype, WeightDtype::Fp16) {
+                rust_vattention::cuda::KvDtype::Fp16
+            } else {
+                rust_vattention::cuda::KvDtype::Fp32
+            },
         )?)),
         Backend::Cpu => Engine::Cpu(Box::new(model.session()?)),
     };

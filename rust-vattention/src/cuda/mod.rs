@@ -96,6 +96,23 @@ pub struct CacheStats {
     pub mapped_bytes: usize,
 }
 
+/// Storage precision of the virtually contiguous K/V cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvDtype {
+    #[default]
+    Fp32,
+    Fp16,
+}
+impl KvDtype {
+    fn bytes(self) -> usize {
+        if self == Self::Fp16 {
+            2
+        } else {
+            4
+        }
+    }
+}
+
 /// Single-request decoder. GPU weights, scratch, and cache all live on device.
 /// Host sampling transfers only the next-token logits back to the CPU.
 pub struct CudaSession {
@@ -120,6 +137,9 @@ pub struct CudaSession {
     layout: Layout,
     weights: Buffer,
     weight_bytes: usize,
+    kv_bytes: usize,
+    qkv_warp: bool,
+    fused_prefill: bool,
     keys: Vec<VmmBuffer>,
     values: Vec<VmmBuffer>,
     x: Buffer,
@@ -153,6 +173,18 @@ impl CudaSession {
         chunk_bytes: usize,
         fp16: bool,
     ) -> Result<Self> {
+        Self::new_with_dtypes(model, device, chunk_bytes, fp16, KvDtype::Fp32)
+    }
+
+    /// Choose weight and KV storage independently; accumulation stays FP32.
+    pub fn new_with_dtypes(
+        model: &Model,
+        device: usize,
+        chunk_bytes: usize,
+        fp16: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self> {
+        let kv_bytes = kv_dtype.bytes();
         let prefill_limit = std::env::var("RUST_VATTENTION_PREFILL_BATCH")
             .map_or(Ok(4096), |v| v.parse::<usize>())?;
         ensure!(
@@ -166,6 +198,9 @@ impl CudaSession {
             options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
             ..Default::default()
         };
+        if kv_dtype == KvDtype::Fp16 {
+            options.options.push("-DKV_FP16=1".into());
+        }
         if fp16 {
             options.options.push("-DWEIGHTS_FP16=1".into());
         }
@@ -188,6 +223,7 @@ impl CudaSession {
         for name in [
             "embedding",
             "add_bias",
+            "cache_write",
             "set_step",
             "argmax",
             "mma_causal_attention",
@@ -207,6 +243,7 @@ impl CudaSession {
             "sample_final",
             "embedding_step",
             "qkv_transform",
+            "qkv_transform_warp",
             "swiglu_pair",
             "matvec",
             "rmsnorm",
@@ -219,6 +256,9 @@ impl CudaSession {
             "attention_values",
             "embedding_batch",
             "norm_batch",
+            "norm_batch_half",
+            "add_norm_half",
+            "swiglu_pair_half",
             "add_norm",
             "to_half",
             "batch_attention",
@@ -228,7 +268,7 @@ impl CudaSession {
         let c = &model.config;
         let weight_bytes = if fp16 { 2 } else { 4 };
         let (weights, layout) = weights::upload(&ctx, model, fp16)?;
-        let cache_bytes = product(&[c.context, c.head_dim, c.kv_heads, 4])?;
+        let cache_bytes = product(&[c.context, c.head_dim, c.kv_heads, kv_bytes])?;
         let mut keys = Vec::new();
         let mut values = Vec::new();
         for _ in 0..c.layers {
@@ -286,7 +326,7 @@ impl CudaSession {
                 let dir = std::env::var_os("RUST_VATTENTION_CUTILE_DIR")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| "target/cutile".into());
-                Some(cutile::Attention::load(&ctx, c, &dir)?)
+                Some(cutile::Attention::load(&ctx, c, &dir, kv_bytes)?)
             } else {
                 None
             },
@@ -314,6 +354,9 @@ impl CudaSession {
             layout,
             weights,
             weight_bytes,
+            kv_bytes,
+            qkv_warp: std::env::var("RUST_VATTENTION_QKV_KERNEL").as_deref() != Ok("block"),
+            fused_prefill: std::env::var("RUST_VATTENTION_FUSED_PREFILL").as_deref() != Ok("0"),
             keys,
             values,
             position: 0,
@@ -390,6 +433,13 @@ impl CudaSession {
         }
         Ok(())
     }
+    fn launch_qkv(&self, args: &[u64], heads: usize) -> Result<()> {
+        if self.qkv_warp && args.last().copied().unwrap_or(0) > 1 {
+            self.launch("qkv_transform_warp", args, heads.div_ceil(8))
+        } else {
+            self.launch("qkv_transform", args, heads)
+        }
+    }
     fn matvec(&self, out: u64, x: u64, w: usize, n: usize, rows: usize) -> Result<()> {
         self.launch(
             "matvec",
@@ -427,7 +477,7 @@ impl CudaSession {
         // Allocate before scheduling any kernels. No mapping is changed while
         // in-flight work might use it; previous forward ends with a sync copy.
         for b in self.keys.iter_mut().chain(&mut self.values) {
-            b.ensure_bytes(length * kv * 4)?;
+            b.ensure_bytes(length * kv * self.kv_bytes)?;
         }
         self.launch(
             "embedding",
@@ -443,8 +493,16 @@ impl CudaSession {
             let l = &self.layout;
             let key = self.keys[layer].address;
             let value = self.values[layer].address;
-            let current_key = key + (pos * kv * 4) as u64;
-            let current_value = value + (pos * kv * 4) as u64;
+            let current_key = if self.kv_bytes == 2 {
+                self.qkv.ptr + (qdim * 4) as u64
+            } else {
+                key + (pos * kv * 4) as u64
+            };
+            let current_value = if self.kv_bytes == 2 {
+                self.qkv.ptr + ((qdim + kv) * 4) as u64
+            } else {
+                value + (pos * kv * 4) as u64
+            };
             self.norm(self.xb.ptr, self.x.ptr, l.att_norm.start + layer * d)?;
             self.matvec(
                 self.q.ptr,
@@ -525,6 +583,19 @@ impl CudaSession {
                 ],
                 (kv / 2).div_ceil(256),
             )?;
+            if self.kv_bytes == 2 {
+                self.launch(
+                    "cache_write",
+                    &[
+                        key + (pos * kv * 2) as u64,
+                        value + (pos * kv * 2) as u64,
+                        current_key,
+                        current_value,
+                        kv as u64,
+                    ],
+                    kv.div_ceil(256),
+                )?;
+            }
             let kv_mul = (c.heads / c.kv_heads) as u64;
             self.launch(
                 "scores",
@@ -778,45 +849,47 @@ mod tests {
         let path = std::env::var("RUST_VATTENTION_TEST_MODEL")?;
         let mut model = Model::load(path)?;
         model.config.context = 4096;
-        let mut graph = CudaSession::new_with_fp16(&model, 0, 65536, true)?;
-        let mut eager = CudaSession::new_with_fp16(&model, 0, 65536, true)?;
-        eager.use_graphs = false;
-        graph.forward(1)?;
-        assert!(!graph.decode_graphs.is_empty());
-        let stride = model.config.head_dim * model.config.kv_heads * 4;
-        let prefix = graph.keys[0].mapped / stride;
-        ensure!(
-            prefix + 8 < model.config.context,
-            "test model cannot reach VMM boundary"
-        );
-        let tokens: Vec<_> = (0..prefix)
-            .map(|i| (i * 17 + 3) % model.config.vocab_size)
-            .collect();
-        let addresses: Vec<_> = graph
-            .keys
-            .iter()
-            .chain(&graph.values)
-            .map(|b| b.address)
-            .collect();
-        for _ in 0..2 {
-            graph.reset_and_release()?;
-            eager.reset_and_release()?;
-            compare(eager.prefill(&tokens)?, graph.prefill(&tokens)?);
-            let mapped = graph.cache_stats().mapped_bytes;
-            for token in [1, 7, 9, 2, 13, 17, 21, 23] {
-                compare(eager.forward(token)?, graph.forward(token)?);
-            }
-            assert!(graph.cache_stats().mapped_bytes > mapped);
-            assert_eq!(
-                addresses,
-                graph
-                    .keys
-                    .iter()
-                    .chain(&graph.values)
-                    .map(|b| b.address)
-                    .collect::<Vec<_>>()
-            );
+        for kv_dtype in [KvDtype::Fp32, KvDtype::Fp16] {
+            let mut graph = CudaSession::new_with_dtypes(&model, 0, 65536, true, kv_dtype)?;
+            let mut eager = CudaSession::new_with_dtypes(&model, 0, 65536, true, kv_dtype)?;
+            eager.use_graphs = false;
+            graph.forward(1)?;
             assert!(!graph.decode_graphs.is_empty());
+            let stride = model.config.head_dim * model.config.kv_heads * graph.kv_bytes;
+            let prefix = graph.keys[0].mapped / stride;
+            ensure!(
+                prefix + 8 < model.config.context,
+                "test model cannot reach VMM boundary"
+            );
+            let tokens: Vec<_> = (0..prefix)
+                .map(|i| (i * 17 + 3) % model.config.vocab_size)
+                .collect();
+            let addresses: Vec<_> = graph
+                .keys
+                .iter()
+                .chain(&graph.values)
+                .map(|b| b.address)
+                .collect();
+            for _ in 0..2 {
+                graph.reset_and_release()?;
+                eager.reset_and_release()?;
+                compare(eager.prefill(&tokens)?, graph.prefill(&tokens)?);
+                let mapped = graph.cache_stats().mapped_bytes;
+                for token in [1, 7, 9, 2, 13, 17, 21, 23] {
+                    compare(eager.forward(token)?, graph.forward(token)?);
+                }
+                assert!(graph.cache_stats().mapped_bytes > mapped);
+                assert_eq!(
+                    addresses,
+                    graph
+                        .keys
+                        .iter()
+                        .chain(&graph.values)
+                        .map(|b| b.address)
+                        .collect::<Vec<_>>()
+                );
+                assert!(!graph.decode_graphs.is_empty());
+            }
         }
         Ok(())
     }
@@ -828,25 +901,27 @@ mod tests {
             model.config.vocab_size > 1024,
             "test requires multiple argmax blocks"
         );
-        let mut gpu = CudaSession::new(&model, 0, 65536)?;
-        let mut values = vec![-9.; model.config.vocab_size];
-        values[1023] = 2.;
-        values[1024] = 2.;
-        gpu.logits.upload(&values)?;
-        assert_eq!(gpu.greedy_from_logits()?, 1023);
-        values.fill(f32::MIN);
-        gpu.logits.upload(&values)?;
-        assert_eq!(gpu.greedy_from_logits()?, 0);
-        values.fill(-0.0);
-        values[1] = 0.0;
-        gpu.logits.upload(&values)?;
-        assert_eq!(gpu.greedy_from_logits()?, 0);
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            values.fill(-1.);
-            values[2] = 100.;
-            values[1024] = bad;
+        for kv_dtype in [KvDtype::Fp32, KvDtype::Fp16] {
+            let mut gpu = CudaSession::new_with_dtypes(&model, 0, 65536, false, kv_dtype)?;
+            let mut values = vec![-9.; model.config.vocab_size];
+            values[1023] = 2.;
+            values[1024] = 2.;
             gpu.logits.upload(&values)?;
-            assert!(gpu.greedy_from_logits().is_err());
+            assert_eq!(gpu.greedy_from_logits()?, 1023);
+            values.fill(f32::MIN);
+            gpu.logits.upload(&values)?;
+            assert_eq!(gpu.greedy_from_logits()?, 0);
+            values.fill(-0.0);
+            values[1] = 0.0;
+            gpu.logits.upload(&values)?;
+            assert_eq!(gpu.greedy_from_logits()?, 0);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                values.fill(-1.);
+                values[2] = 100.;
+                values[1024] = bad;
+                gpu.logits.upload(&values)?;
+                assert!(gpu.greedy_from_logits().is_err());
+            }
         }
         Ok(())
     }

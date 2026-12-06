@@ -13,7 +13,7 @@ __device__ __forceinline__ void mma_tf32(float* d,unsigned a0,unsigned a1,unsign
 // TF32 inputs, FP32 accumulation, FP16 projection output. FP32 VMM K/V are
 // read directly with their token stride; no score matrix or KV copy exists.
 extern "C" __global__ void mma_causal_attention(unsigned short* out,const float* query,
-    const float* keys,const float* values,U tokens,U heads,U kv_heads,U position) {
+    const KV* keys,const KV* values,U tokens,U heads,U kv_heads,U position) {
 #if __CUDA_ARCH__ >= 800
     const U lane=threadIdx.x%32,warp=threadIdx.x/32,group=lane/4,thread=lane%4;
     const U h=blockIdx.x%heads,qstart=(blockIdx.x/heads)*16,kh=h/(heads/kv_heads);
@@ -31,8 +31,8 @@ extern "C" __global__ void mma_causal_attention(unsigned short* out,const float*
     for (U start=(attention_first(position+qstart+1)/32)*32;start<end;start+=32) {
         for (U i=threadIdx.x;i<32*128;i+=128) {
             U row=i/128,col=i%128,t=start+row;
-            k[row*132+col]=tf32_bits(t<end ? keys[t*kvstride+kh*128+col] : 0.f);
-            v[row*136+col]=tf32_bits(t<end ? values[t*kvstride+kh*128+col] : 0.f);
+            k[row*132+col]=tf32_bits(t<end ? load_kv(keys,t*kvstride+kh*128+col) : 0.f);
+            v[row*136+col]=tf32_bits(t<end ? load_kv(values,t*kvstride+kh*128+col) : 0.f);
         }
         __syncthreads();
         float scores[4]={0,0,0,0};

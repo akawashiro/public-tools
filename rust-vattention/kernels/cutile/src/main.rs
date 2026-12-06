@@ -25,6 +25,8 @@ struct Args {
     probe: bool,
     #[arg(long, default_value="tf32", value_parser=["tf32","f16"])]
     mma_type: String,
+    #[arg(long, default_value="fp32", value_parser=["fp32","fp16"])]
+    kv_dtype:String,
     #[arg(long, default_value_t = 16)]
     heads: i32,
     #[arg(long, default_value_t = 8)]
@@ -72,8 +74,9 @@ fn main() -> Result<()> {
                 .context("KV stride exceeds i32")?,
             1,
         ];
+        let suffix=if a.kv_dtype=="fp16" {"-kvfp16"} else {""};
         let stem = format!(
-            "attention-h{}-kv{}-d{}-{}",
+            "attention-h{}-kv{}-d{}-{}{suffix}",
             a.heads, a.kv_heads, a.head_dim, a.arch
         );
         let compiled = KernelCompiler::new(
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
         )
         .generics(vec![
             a.mma_type.clone(),
+            if a.kv_dtype=="fp16" {"f16".into()} else {"f32".into()},
             a.query_tile.to_string(),
             a.key_tile.to_string(),
             a.head_dim.to_string(),
@@ -112,7 +116,7 @@ fn main() -> Result<()> {
                 "heads":a.heads,"kv_heads":a.kv_heads,"head_dim":a.head_dim,
                 "query_tile":a.query_tile,"key_tile":a.key_tile,
                 "cubin":format!("{stem}.cubin"),"cutile_revision":"cced2a35bcc557b30f27209ff3887b4eb728cb63",
-                "mma_type":a.mma_type,"precision":"fp32 VMM cache; fp32 accumulation; fp16 output"
+                "mma_type":a.mma_type,"kv_dtype":a.kv_dtype,"precision":"fp32 VMM cache; fp32 accumulation; fp16 output"
             }))?,
         )?;
     }

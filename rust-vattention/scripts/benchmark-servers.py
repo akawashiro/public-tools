@@ -22,6 +22,7 @@ p.add_argument("--engines", nargs="+", default=["rust", "vllm"], choices=["rust"
 p.add_argument("--venv", type=Path, default=ROOT / "target/bench-venv")
 p.add_argument("--result-dir", type=Path, default=ROOT / "benchmarks/results")
 p.add_argument("--port", type=int, default=8100)
+p.add_argument("--rust-kv-dtype", choices=["fp32", "fp16"], default="fp32")
 p.add_argument("--temperature", type=float, default=0.0)
 p.add_argument("--top-p", type=float, default=1.0)
 p.add_argument("--input-len", type=int, default=128)
@@ -41,7 +42,7 @@ if Path("/usr/bin/g++-13").exists():
 def gpu_memory():
     return int(subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], text=True).strip().splitlines()[0])
 
-metadata = {"date":time.strftime("%Y-%m-%dT%H:%M:%S%z"), "input_len":a.input_len, "output_len":a.output_len, "num_prompts":a.num_prompts, "repeats":a.repeats, "concurrency":1, "temperature":a.temperature, "top_p":a.top_p, "seed":42, "context_length":a.context_length, "vllm_kv_cache_mib":a.kv_cache_mib, "gpu":subprocess.check_output(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], text=True).strip(), "versions":subprocess.check_output([str(a.venv/"bin/python"), "-c", "import vllm,torch,transformers;print(vllm.__version__,torch.__version__,transformers.__version__)"], text=True).strip()}
+metadata = {"date":time.strftime("%Y-%m-%dT%H:%M:%S%z"), "input_len":a.input_len, "output_len":a.output_len, "num_prompts":a.num_prompts, "repeats":a.repeats, "concurrency":1, "rust_kv_dtype":a.rust_kv_dtype, "temperature":a.temperature, "top_p":a.top_p, "seed":42, "context_length":a.context_length, "vllm_kv_cache_mib":a.kv_cache_mib, "gpu":subprocess.check_output(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], text=True).strip(), "versions":subprocess.check_output([str(a.venv/"bin/python"), "-c", "import vllm,torch,transformers;print(vllm.__version__,torch.__version__,transformers.__version__)"], text=True).strip()}
 (a.result_dir/"environment.json").write_text(json.dumps(metadata, indent=2)+"\n")
 
 for model in a.models:
@@ -55,7 +56,7 @@ for model in a.models:
             print("skip completed", name, flush=True)
             continue
         if engine == "rust":
-            cmd = [str(ROOT/"target/release/rust-vattention"), "--serve", "--model", str(snapshot), "--weight-dtype", "fp16", "--context-length", str(a.context_length), "--port", str(a.port)]
+            cmd = [str(ROOT/"target/release/rust-vattention"), "--serve", "--model", str(snapshot), "--weight-dtype", "fp16", "--kv-dtype", a.rust_kv_dtype, "--context-length", str(a.context_length), "--port", str(a.port)]
             served_name = str(snapshot)
         else:
             cmd = [str(a.venv/"bin/vllm"), "serve", str(snapshot), "--served-model-name", model, "--dtype", "half", "--max-model-len", str(a.context_length), "--max-num-seqs", "1", "--max-num-batched-tokens", str(a.context_length), "--disable-prefix-caching", "--kv-cache-memory-bytes", str(a.kv_cache_mib*1024**2), "--generation-config", "vllm", "--host", "127.0.0.1", "--port", str(a.port)]

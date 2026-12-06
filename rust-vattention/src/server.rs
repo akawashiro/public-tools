@@ -393,9 +393,43 @@ pub async fn serve(
     chunk: usize,
     fp16: bool,
 ) -> Result<()> {
+    serve_with_kv_dtype(
+        model,
+        tokenizer,
+        id,
+        host,
+        port,
+        gpu,
+        device,
+        chunk,
+        fp16,
+        crate::cuda::KvDtype::Fp32,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_kv_dtype(
+    model: Model,
+    tokenizer: TextTokenizer,
+    id: String,
+    host: String,
+    port: u16,
+    gpu: bool,
+    device: usize,
+    chunk: usize,
+    fp16: bool,
+    kv_dtype: crate::cuda::KvDtype,
+) -> Result<()> {
     ensure!(chunk > 0, "KV chunk must be positive");
+    ensure!(
+        gpu || kv_dtype == crate::cuda::KvDtype::Fp32,
+        "FP16 KV storage requires CUDA"
+    );
     let cuda = if gpu {
-        Some(CudaSession::new_with_fp16(&model, device, chunk, fp16)?)
+        Some(CudaSession::new_with_dtypes(
+            &model, device, chunk, fp16, kv_dtype,
+        )?)
     } else {
         None
     };
