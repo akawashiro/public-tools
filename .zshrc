@@ -20,7 +20,10 @@ export PATH="${KREW_ROOT:-$HOME/.krew}/bin:$PATH"
 
 zshrc_dir="${${(%):-%N}:A:h}"
 if [ -f "$zshrc_dir/secret_tokens" ]; then
-  source "$zshrc_dir/secret_tokens"
+  () {
+    setopt localoptions allexport
+    source "$zshrc_dir/secret_tokens"
+  }
 fi
 
 if [ -f $zshrc_dir/machine_specific.zsh ]; then
