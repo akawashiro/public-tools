@@ -9,5 +9,4 @@
 # caching TTL in seconds, and another optional field for arbitrary
 # flags.   Prepend the keygrip with an '!' mark to disable it.
 
-8C0DC2EBC71A1155913C7C89B8B5FD01E19DFC90 0
 1D158C5860D13C3E5ED5DEE6487285E87EAD6240 0
