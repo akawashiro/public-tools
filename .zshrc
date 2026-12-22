@@ -455,6 +455,24 @@ export PATH=$(echo $PATH | sed -e "s|:/bin:|:|g"):/bin
 
 ########## ssh-agent start #########
 
+# Reuse the agent behind ~/.ssh/agent.sock if it is alive. Otherwise every shell
+# would leave a new ssh-agent running.
+function setup_ssh_agent() {
+    local key=$1 agent_status
+    SSH_AUTH_SOCK=$HOME/.ssh/agent.sock ssh-add -l >/dev/null 2>&1
+    agent_status=$?
+    # 0: has keys, 1: has no key, 2: cannot connect
+    if [ "$agent_status" -le 1 ]; then
+        export SSH_AUTH_SOCK=$HOME/.ssh/agent.sock
+        unset SSH_AGENT_PID
+    else
+        eval "$(ssh-agent -s)" > /dev/null
+    fi
+    if ! ssh-add -l 2>/dev/null | grep -qF "$(ssh-keygen -lf "$key" | awk '{print $2}')"; then
+        ssh-add "$key"
+    fi
+}
+
 if [[ "$(gpg --list-secret-keys | grep 3FB4269CA58D57F0326C1F7488737135568C1AC5 | wc -l)" == "1" ]]; then
     echo "Setup ssh-agent with gpg-agent because I found the gpg key."
     # gpg --export-ssh-key <key-id> to get the public key
@@ -464,12 +482,10 @@ else
     echo "Try setting up ssh-agent with ssh identification file because I cannot find the gpg key."
     if [[ -f ~/.ssh/id_rsa ]]; then
         echo "Setup ssh-agent with ~/.ssh/id_rsa."
-        eval $(ssh-agent -s) > /dev/null
-        ssh-add ~/.ssh/id_rsa
+        setup_ssh_agent ~/.ssh/id_rsa
     elif [[ -f ~/.ssh/id_ed25519 ]]; then
         echo "Setup ssh-agent with ~/.ssh/id_ed25519."
-        eval $(ssh-agent -s) > /dev/null
-        ssh-add ~/.ssh/id_ed25519
+        setup_ssh_agent ~/.ssh/id_ed25519
     else
         echo "No ssh identification file found. Failed to start ssh-agent."
     fi
@@ -483,10 +499,11 @@ gpg-connect-agent updatestartuptty /bye >/dev/null
 
 ########## ssh-agent and tmux start #########
 
-agent="$HOME/.ssh/agent"
+# ~/.ssh/agent is the directory where OpenSSH >= 10.1 puts its sockets
+agent="$HOME/.ssh/agent.sock"
 if [ -S "$SSH_AUTH_SOCK" ]; then
     case $SSH_AUTH_SOCK in
-    /tmp/*/agent.[0-9]*)
+    /tmp/*/agent.[0-9]*|"$HOME"/.ssh/agent/*)
         ln -snf "$SSH_AUTH_SOCK" $agent && export SSH_AUTH_SOCK=$agent
     esac
 elif [ -S $agent ]; then
