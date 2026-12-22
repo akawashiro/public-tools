@@ -203,31 +203,6 @@ IGNOREEOF=1000
 
 shopt -s checkwinsize
 
-# cd したら自動的に pushd する。重複したディレクトリは追加しない
-# zsh のグローバル alias の代わりに cd ... と cd .... も使える
-function cd() {
-    local args=() arg old=$PWD i
-    for arg in "$@"; do
-        case $arg in
-            ...) args+=(../..) ;;
-            ....) args+=(../../..) ;;
-            *) args+=("$arg") ;;
-        esac
-    done
-    builtin cd "${args[@]}" || return
-    [[ "$PWD" == "$old" ]] && return
-
-    builtin pushd -n "$old" >/dev/null
-    local stack
-    mapfile -t stack < <(builtin dirs -l -p)
-    for ((i = ${#stack[@]} - 1; i >= 1; i--)); do
-        if [[ "${stack[i]}" == "$PWD" ]] || { ((i > 1)) && [[ "${stack[i]}" == "$old" ]]; }; then
-            builtin popd -n "+$i" >/dev/null
-        fi
-    done
-    return 0
-}
-
 ########## bash miscellaneous end ###########
 
 ########## History start ###########

@@ -275,12 +275,6 @@ setopt ignore_eof
 # '#' 以降をコメントとして扱う
 setopt interactive_comments
 
-# cd したら自動的にpushdする
-setopt auto_pushd
-
-# 重複したディレクトリを追加しない
-setopt pushd_ignore_dups
-
 # 同時に起動したzshの間でヒストリを共有する
 setopt share_history
 
@@ -318,8 +312,6 @@ alias sudo='sudo '
 # Global alias
 # alias -g L='| less'
 # alias -g G='| grep'
-alias -g ...='../..'
-alias -g ....='../../..'
 
 ########## alias end ##########
 
