@@ -182,23 +182,23 @@ set -o vi
 # Without this readline rebinds ^V and ^W to the tty's special characters
 bind 'set bind-tty-special-chars off'
 
-# ^W で空白か / までを削除する
+# ^W deletes back to a space or /
 bind -m vi-insert '"\C-w": unix-filename-rubout'
 
-# 補完で大文字と小文字を区別しない
+# Ignore case in completion
 bind 'set completion-ignore-case on'
-# シンボリックリンクのディレクトリも補完時に末尾へ / を付ける
+# Also append / to symlinked directories in completion
 bind 'set mark-symlinked-directories on'
-# 候補が複数あれば一度の Tab で一覧を出す
+# List the candidates on the first Tab when there are several
 bind 'set show-all-if-ambiguous on'
 
-# beep を無効にする
+# Disable beep
 bind 'set bell-style none'
 
-# フローコントロールを無効にする
+# Disable flow control
 [ -t 0 ] && stty -ixon
 
-# Ctrl+D で bash を終了しない
+# Do not exit bash with Ctrl+D
 IGNOREEOF=1000
 
 shopt -s checkwinsize

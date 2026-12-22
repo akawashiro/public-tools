@@ -238,53 +238,53 @@ zshaddhistory() {
   return 1
 }
 
-# 単語の区切り文字を指定する
+# Set the word delimiters
 autoload -Uz select-word-style
 select-word-style default
-# ここで指定した文字は単語区切りとみなされる
-# / も区切りと扱うので、^W でディレクトリ１つ分を削除できる
+# The characters given here are treated as word delimiters
+# / is one of them, so ^W deletes a single directory name
 zstyle ':zle:*' word-chars " /=;@:{},|"
 zstyle ':zle:*' word-style unspecified
 
-# 補完で小文字でも大文字にマッチさせる
+# Let lowercase letters match uppercase ones in completion
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
 
-# ../ の後は今いるディレクトリを補完しない
+# Do not complete the current directory after ../
 zstyle ':completion:*' ignore-parents parent pwd ..
 
-# sudo の後ろでコマンド名を補完する
+# Complete command names after sudo
 zstyle ':completion:*:sudo:*' command-path /usr/local/sbin /usr/local/bin \
                    /usr/sbin /usr/bin /sbin /bin /usr/X11R6/bin
 
-# ps コマンドのプロセス名補完
+# Complete process names for the ps command
 zstyle ':completion:*:processes' command 'ps x -o pid,s,args'
 
-# オプション
-# 日本語ファイル名を表示可能にする
+# Options
+# Allow Japanese file names to be displayed
 setopt print_eight_bit
 
-# beep を無効にする
+# Disable beep
 setopt no_beep
 
-# フローコントロールを無効にする
+# Disable flow control
 setopt no_flow_control
 
-# Ctrl+Dでzshを終了しない
+# Do not exit zsh with Ctrl+D
 setopt ignore_eof
 
-# '#' 以降をコメントとして扱う
+# Treat everything after '#' as a comment
 setopt interactive_comments
 
-# 同時に起動したzshの間でヒストリを共有する
+# Share the history between running zsh sessions
 setopt share_history
 
-# 同じコマンドをヒストリに残さない
+# Do not keep duplicates of a command in the history
 setopt hist_ignore_all_dups
 
-# スペースから始まるコマンド行はヒストリに残さない
+# Do not keep command lines starting with a space in the history
 setopt hist_ignore_space
 
-# ヒストリに保存するときに余分なスペースを削除する
+# Remove extra spaces when saving to the history
 setopt hist_reduce_blanks
 
 ########## zsh miscellaneous end ###########
