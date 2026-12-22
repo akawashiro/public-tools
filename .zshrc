@@ -238,59 +238,53 @@ zshaddhistory() {
   return 1
 }
 
-# 単語の区切り文字を指定する
+# Set the word delimiters
 autoload -Uz select-word-style
 select-word-style default
-# ここで指定した文字は単語区切りとみなされる
-# / も区切りと扱うので、^W でディレクトリ１つ分を削除できる
+# The characters given here are treated as word delimiters
+# / is one of them, so ^W deletes a single directory name
 zstyle ':zle:*' word-chars " /=;@:{},|"
 zstyle ':zle:*' word-style unspecified
 
-# 補完で小文字でも大文字にマッチさせる
+# Let lowercase letters match uppercase ones in completion
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
 
-# ../ の後は今いるディレクトリを補完しない
+# Do not complete the current directory after ../
 zstyle ':completion:*' ignore-parents parent pwd ..
 
-# sudo の後ろでコマンド名を補完する
+# Complete command names after sudo
 zstyle ':completion:*:sudo:*' command-path /usr/local/sbin /usr/local/bin \
                    /usr/sbin /usr/bin /sbin /bin /usr/X11R6/bin
 
-# ps コマンドのプロセス名補完
+# Complete process names for the ps command
 zstyle ':completion:*:processes' command 'ps x -o pid,s,args'
 
-# オプション
-# 日本語ファイル名を表示可能にする
+# Options
+# Allow Japanese file names to be displayed
 setopt print_eight_bit
 
-# beep を無効にする
+# Disable beep
 setopt no_beep
 
-# フローコントロールを無効にする
+# Disable flow control
 setopt no_flow_control
 
-# Ctrl+Dでzshを終了しない
+# Do not exit zsh with Ctrl+D
 setopt ignore_eof
 
-# '#' 以降をコメントとして扱う
+# Treat everything after '#' as a comment
 setopt interactive_comments
 
-# cd したら自動的にpushdする
-setopt auto_pushd
-
-# 重複したディレクトリを追加しない
-setopt pushd_ignore_dups
-
-# 同時に起動したzshの間でヒストリを共有する
+# Share the history between running zsh sessions
 setopt share_history
 
-# 同じコマンドをヒストリに残さない
+# Do not keep duplicates of a command in the history
 setopt hist_ignore_all_dups
 
-# スペースから始まるコマンド行はヒストリに残さない
+# Do not keep command lines starting with a space in the history
 setopt hist_ignore_space
 
-# ヒストリに保存するときに余分なスペースを削除する
+# Remove extra spaces when saving to the history
 setopt hist_reduce_blanks
 
 ########## zsh miscellaneous end ###########
@@ -318,8 +312,6 @@ alias sudo='sudo '
 # Global alias
 # alias -g L='| less'
 # alias -g G='| grep'
-alias -g ...='../..'
-alias -g ....='../../..'
 
 ########## alias end ##########
 
@@ -455,6 +447,24 @@ export PATH=$(echo $PATH | sed -e "s|:/bin:|:|g"):/bin
 
 ########## ssh-agent start #########
 
+# Reuse the agent behind ~/.ssh/agent.sock if it is alive. Otherwise every shell
+# would leave a new ssh-agent running.
+function setup_ssh_agent() {
+    local key=$1 agent_status
+    SSH_AUTH_SOCK=$HOME/.ssh/agent.sock ssh-add -l >/dev/null 2>&1
+    agent_status=$?
+    # 0: has keys, 1: has no key, 2: cannot connect
+    if [ "$agent_status" -le 1 ]; then
+        export SSH_AUTH_SOCK=$HOME/.ssh/agent.sock
+        unset SSH_AGENT_PID
+    else
+        eval "$(ssh-agent -s)" > /dev/null
+    fi
+    if ! ssh-add -l 2>/dev/null | grep -qF "$(ssh-keygen -lf "$key" | awk '{print $2}')"; then
+        ssh-add "$key"
+    fi
+}
+
 if [[ "$(gpg --list-secret-keys | grep 3FB4269CA58D57F0326C1F7488737135568C1AC5 | wc -l)" == "1" ]]; then
     echo "Setup ssh-agent with gpg-agent because I found the gpg key."
     # gpg --export-ssh-key <key-id> to get the public key
@@ -464,12 +474,10 @@ else
     echo "Try setting up ssh-agent with ssh identification file because I cannot find the gpg key."
     if [[ -f ~/.ssh/id_rsa ]]; then
         echo "Setup ssh-agent with ~/.ssh/id_rsa."
-        eval $(ssh-agent -s) > /dev/null
-        ssh-add ~/.ssh/id_rsa
+        setup_ssh_agent ~/.ssh/id_rsa
     elif [[ -f ~/.ssh/id_ed25519 ]]; then
         echo "Setup ssh-agent with ~/.ssh/id_ed25519."
-        eval $(ssh-agent -s) > /dev/null
-        ssh-add ~/.ssh/id_ed25519
+        setup_ssh_agent ~/.ssh/id_ed25519
     else
         echo "No ssh identification file found. Failed to start ssh-agent."
     fi
@@ -483,10 +491,11 @@ gpg-connect-agent updatestartuptty /bye >/dev/null
 
 ########## ssh-agent and tmux start #########
 
-agent="$HOME/.ssh/agent"
+# ~/.ssh/agent is the directory where OpenSSH >= 10.1 puts its sockets
+agent="$HOME/.ssh/agent.sock"
 if [ -S "$SSH_AUTH_SOCK" ]; then
     case $SSH_AUTH_SOCK in
-    /tmp/*/agent.[0-9]*)
+    /tmp/*/agent.[0-9]*|"$HOME"/.ssh/agent/*)
         ln -snf "$SSH_AUTH_SOCK" $agent && export SSH_AUTH_SOCK=$agent
     esac
 elif [ -S $agent ]; then
